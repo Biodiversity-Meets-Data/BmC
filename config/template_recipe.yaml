@@ -31,15 +31,28 @@ temporal:
   start_month: 1
   end_year: 2025
   end_month: 12
-  time_aggregation: "monthly"
 
 # ======================================================================
 # 2. DATA SOURCES
 # ======================================================================
 sources:
   gbif:
-    #When the user wishes to load in a file on disc provide path here
+    # =======================================================================
+    # 0. DATA SOURCE SELECTION (Choose one)
+    # =======================================================================
+    # Path to a local .parquet, .csv, or .zip file on disk
     local_file_path: 
+
+    # GBIF Parquet snapshot on S3: set to "latest" or a specific date (e.g. "2026-10-01")
+    snapshot: "latest"
+
+    # Boolean toggle to use the remote GBIF SQL API instead of a snapshot/local file
+    use_sql_api: false
+
+    # Optional: S3 bucket/region overrides for snapshots
+    snapshot_bucket: "gbif-open-data-eu-central-1"
+    snapshot_region: "eu-central-1"
+     
     # =======================================================================
     # 1. QUERY & FILTER CONFIGURATION
     # Defines exactly what data is pulled from the GBIF network.
@@ -72,9 +85,6 @@ sources:
     # Controls how taxonomic lineages are resolved and appended.
     # =======================================================================
     taxonomy:
-      # If true, cross-references and aligns taxa against the Catalogue of Life (CoL) backbone.
-      col_backbone: true
-      
       # Defines the deepest taxonomic rank to include (kingdom, phylum, class, order, family, genus).
       # If left empty, only the species key will be retained as an identifier in the final table.
       lowest_level: 
