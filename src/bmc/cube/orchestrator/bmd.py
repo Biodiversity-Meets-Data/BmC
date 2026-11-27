@@ -406,19 +406,20 @@ class bmdCube:
         # =================================================================
         gbif_cfg = sources.get("gbif")
         gbif_local_path = gbif_cfg.get("local_file_path") if gbif_cfg else None
-        
+        gbif_use_snapshot = bool(gbif_cfg.get("snapshot")) if gbif_cfg else False
+
         if gbif_cfg is not None and gbif_cfg.get("enabled", True):
             gbif_inst = self._source_map["gbif"]()
-            
+
             if gbif_local_path:
                 log_execution(logger, f"--- Local GBIF data detected: {gbif_local_path}. Bypassing server request. ---", logging.INFO)
+            elif gbif_use_snapshot:
+                log_execution(logger, f"--- GBIF Snapshot mode detected ('{gbif_cfg['snapshot']}'). Bypassing SQL API submission. ---", logging.INFO)
             else:
                 log_execution(logger, "--- Submitting GBIF Query (Running in Background) ---", logging.INFO)
                 query = gbif_inst.generate_gbif_query_from_recipe(recipe, logger=logger)
-                
                 raw_key_response = sql.submit_gbif_query(query, creds=creds)
                 gbif_download_key = raw_key_response.get("key") if isinstance(raw_key_response, dict) else raw_key_response
-
         # =================================================================
         # PHASE 2: PROCESS ALL OTHER DATASETS (RASTER / OTHER VECTORS)
         # =================================================================
@@ -457,26 +458,25 @@ class bmdCube:
             if gbif_local_path:
                 log_execution(logger, "--- Processing Local GBIF Data ---", logging.INFO)
                 local_data_path = gbif_local_path
-                
             elif gbif_download_key:
                 log_execution(logger, "--- Fetching and Processing GBIF Data ---", logging.INFO)
                 download_dir = os.path.join(base_dir, "downloads")
                 os.makedirs(download_dir, exist_ok=True)
-                
+
                 download_info = sql.fetch_gbif_download(gbif_download_key, target_dir=download_dir, max_time=10800, creds=creds)
                 local_data_path = download_info.get("path") if isinstance(download_info, dict) else download_info
             else:
                 local_data_path = None
 
-            if local_data_path:
+            if local_data_path or gbif_use_snapshot:
                 log_execution(logger, "Initializing GBIF cube generation...", logging.INFO)
                 res = gbif_inst.process_cube(
-                    recipe=recipe, 
+                    recipe=recipe,
                     dataset_name="gbif",
                     downloaded_filepath=local_data_path,
                     logger=logger
                 )
-                
+
                 item = self._collect_stac_item(res, "gbif", cube_dir, logger)
                 if item:
                     stac_items.append(item)
