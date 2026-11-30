@@ -2,7 +2,7 @@ from bmc.cube.spatiotemporal.vector import *
 import yaml
 import os
 import pandas as pd
-from bmc.datasource.gbif import sql
+from bmc.datasource.gbif import sql, snapshot
 import re
 from shapely.geometry import box
 import zipfile
@@ -34,6 +34,55 @@ class gbifCube(vectorCube):
     fetch_data(recipe, logger=None, downloaded_filepath=None, **kwargs)
         Loads data from file/download, validates inputs, and dispatches topology generation.
     """
+    def _resolve_source_mode(self, gbif_cfg: dict) -> str:
+        """Determine which GBIF ingestion backend to use: 'local', 'snapshot', or 'sql_api'."""
+        has_local = bool(gbif_cfg.get("local_file_path"))
+        has_snapshot = bool(gbif_cfg.get("snapshot"))
+        use_sql_api = bool(gbif_cfg.get("use_sql_api", False))
+
+        active_modes = [
+            name for name, active in [
+                ("local", has_local),
+                ("snapshot", has_snapshot),
+                ("sql_api", use_sql_api),
+            ]
+            if active
+        ]
+
+        if len(active_modes) > 1:
+            raise ValueError(
+                f"Ambiguous GBIF source configuration: multiple sources enabled ({active_modes}). "
+                "Specify only one of 'local_file_path', 'snapshot', or 'use_sql_api: true'."
+            )
+        if not active_modes:
+            raise ValueError(
+                "No GBIF data source configured. Set 'local_file_path', 'snapshot', or 'use_sql_api: true'."
+            )
+
+        return active_modes[0]
+
+    def _build_safe_wkt_from_recipe(self, recipe: dict, logger: Optional[logging.Logger] = None) -> str:
+        """Build the buffered WGS84 WKT polygon used by both SQL API and Snapshot queries."""
+        from rasterio.warp import transform_bounds
+
+        spatial_cfg = recipe.get("spatial", {})
+        target_grid_name = self.resolve_target_grid(spatial_cfg, logger)
+        bbox_cfg = spatial_cfg.get("bbox", {})
+        raw_wgs84_bbox = (
+            bbox_cfg.get("long_min"), bbox_cfg.get("lat_min"),
+            bbox_cfg.get("long_max"), bbox_cfg.get("lat_max"),
+        )
+
+        target_crs = self.GRID_REGISTRY[target_grid_name]["crs"]
+        target_bounds = transform_bounds("EPSG:4326", target_crs, *raw_wgs84_bbox)
+        safe_wgs84_bbox = self.build_safe_fetch_envelope(
+            target_grid_name=target_grid_name,
+            target_bounds=target_bounds,
+            source_crs_or_grid="EPSG:4326",
+            pixel_buffer=5,
+            logger=logger,
+        )
+        return sql.bbox2polygon_wkt(safe_wgs84_bbox)
 
     def generate_gbif_query_from_recipe(self, recipe: dict, logger: Optional[logging.Logger] = None) -> str:
         """
@@ -501,24 +550,48 @@ class gbifCube(vectorCube):
         """
         gbif_cfg = recipe.get("sources", {}).get("gbif", {})
         processing_mode = gbif_cfg.get("processing_mode", "vector").lower()
-        is_local_user_file = "local_file_path" in gbif_cfg
-        
-        # =====================================================================
-        # 1. HANDLE MISSING DOWNLOADS & SYNCHRONOUS FALLBACK
-        # =====================================================================
-        # If the asynchronous orchestrator failed to pre-download the data, execute a 
-        # synchronous fallback query to ensure the pipeline proceeds.
-        if not downloaded_filepath or not os.path.exists(downloaded_filepath):
-            log_execution(logger, "No pre-downloaded file provided. Initiating synchronous download...", logging.WARNING)
-            query = self.generate_gbif_query_from_recipe(recipe, logger=logger)
-            
-            raw_key_response = sql.submit_gbif_query(query)
-            download_key = raw_key_response.get("key") if isinstance(raw_key_response, dict) else raw_key_response
-            
-            download_info = sql.fetch_gbif_download(download_key, target_dir=recipe.get('base_dir', './downloads'))
-            downloaded_filepath = download_info.get("path") if isinstance(download_info, dict) else download_info
+        source_mode = self._resolve_source_mode(gbif_cfg)
+        is_local_user_file = source_mode == "local"
 
-        log_execution(logger, f"Loading GBIF data from {downloaded_filepath}...", logging.INFO)
+        # Guard: api_cube requires server-side GBIF SQL aggregation
+        if source_mode == "snapshot" and processing_mode == "api_cube":
+            raise ValueError(
+                "processing_mode='api_cube' is only supported with 'use_sql_api: true'. "
+                "Use 'vector' or 'raw' when fetching from a Parquet snapshot."
+            )
+
+        # =====================================================================
+        # 1. RESOLVE DATA PATH BY SOURCE MODE
+        # =====================================================================
+        if source_mode == "local":
+            downloaded_filepath = gbif_cfg["local_file_path"]
+            if not os.path.exists(downloaded_filepath):
+                raise FileNotFoundError(f"Configured local_file_path does not exist: {downloaded_filepath}")
+
+        elif source_mode == "snapshot":
+            if not downloaded_filepath or not os.path.exists(downloaded_filepath):
+                log_execution(logger, "Fetching GBIF data from S3 Parquet snapshot via DuckDB...", logging.INFO)
+                safe_wkt = self._build_safe_wkt_from_recipe(recipe, logger=logger)
+                target_dir = os.path.join(recipe.get("base_dir", "./downloads"), recipe.get("cube_name", "cube"))
+                output_parquet = os.path.join(target_dir, "gbif_snapshot.parquet")
+
+                downloaded_filepath = snapshot.fetch_gbif_snapshot(
+                    recipe=recipe,
+                    wkt_polygon=safe_wkt,
+                    output_parquet_path=output_parquet,
+                    logger=logger,
+                )
+
+        elif source_mode == "sql_api":
+            if not downloaded_filepath or not os.path.exists(downloaded_filepath):
+                log_execution(logger, "No pre-downloaded file provided. Initiating synchronous GBIF SQL API download...", logging.WARNING)
+                query = self.generate_gbif_query_from_recipe(recipe, logger=logger)
+
+                raw_key_response = sql.submit_gbif_query(query)
+                download_key = raw_key_response.get("key") if isinstance(raw_key_response, dict) else raw_key_response
+
+                download_info = sql.fetch_gbif_download(download_key, target_dir=recipe.get("base_dir", "./downloads"))
+                downloaded_filepath = download_info.get("path") if isinstance(download_info, dict) else download_info
         
         # =====================================================================
         # 2. EXTRACT AND LOAD PAYLOAD I/O
