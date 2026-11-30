@@ -181,6 +181,74 @@ sources:
           weighted: false
           rename: "distinct_observers"
 
+    # --------------------------------------------------------------------
+  # OPENSTREETMAP (OSM) VECTOR LAYERS
+  # Line features (roads, paths, tracks) downloaded via the Overpass API
+  # (OSMnx) and mapped onto the target grid by length share per cell.
+  # --------------------------------------------------------------------
+  osm:
+    enabled: false
+
+    # =======================================================================
+    # 0. DATA SOURCE SELECTION
+    # =======================================================================
+    # Optional: path to a pre-downloaded .gpkg/.parquet/.geojson file. If set and
+    # the file exists, no Overpass request is made (recommended for large extents).
+    local_file_path:
+
+    # Optional: bounding box for the OSM download only. If omitted, the global
+    # 'spatial.bbox' is used. Keep this small: Overpass queries are split into
+    # sub-queries once the area exceeds the server's maximum query size.
+    bbox:
+      long_min:
+      lat_min:
+      long_max:
+      lat_max:
+
+    # Safety limit: abort if the bbox would need more Overpass sub-queries
+    # (per layer) than this value.
+    max_subqueries: 50
+
+    # =======================================================================
+    # 1. QUERY CONFIGURATION
+    # =======================================================================
+    # Each key becomes a value in the 'osm_layer' column. Each value is an OSM
+    # tag filter passed to OSMnx, e.g. {highway: [primary, secondary]}.
+    queries:
+      roads:
+        highway: ["motorway", "trunk", "primary", "secondary", "tertiary"]
+      paths:
+        highway: ["path", "footway", "track", "cycleway"]
+
+    # Geometry types retained after download.
+    geometry_types: ["LineString", "MultiLineString"]
+
+    # Attribute columns retained alongside the geometry. Columns used in
+    # aggregate.metrics (e.g. 'name') must be listed here.
+    attributes: ["name", "highway", "geometry"]
+
+    # =======================================================================
+    # 2. SPATIAL PROCESSING ROUTING
+    # =======================================================================
+    processing_mode: "vector"
+    vector_processing:
+      # Line features are distributed over the grid cells they cross.
+      topology: "linestring"
+      # Share of each line's length per cell (1-to-N weights).
+      mapping_mode: "fractional"
+
+    # =======================================================================
+    # 3. DATA AGGREGATION & METRICS
+    # =======================================================================
+    aggregate:
+      export_unaggregated: true
+      metrics:
+        # Number of distinct named features touching each cell
+        - column: "name"
+          method: "nunique"
+          weighted: false
+          rename: "named_feature_count"
+
   # --------------------------------------------------------------------
   # CHELSA DATASETS (High-Resolution Climatologies)
   # --------------------------------------------------------------------
