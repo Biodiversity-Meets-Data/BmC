@@ -1357,27 +1357,41 @@ class vectorEngine(baseGrid):
         # 3. CHECK A: CONSERVATION OF MASS (Fractional Mapping)
         # =====================================================================
         if mapping_mode == "fractional":
-            weight_col = "areal_fraction" if "areal_fraction" in targ_proj.columns else "fraction"
+            weight_col = next(
+                (c for c in ("areal_fraction", "length_fraction", "fraction") if c in targ_proj.columns),
+                None,
+            )
+            if weight_col is None:
+                raise KeyError(
+                    f"No fractional weight column found in transformed data. "
+                    f"Available columns: {list(targ_proj.columns)}"
+                )
+
             link_col = 'src_uid' if 'src_uid' in targ_proj.columns else targ_proj.index.name or 'src_uid'
             if link_col not in targ_proj.columns:
                 targ_proj['src_uid'] = targ_proj.index
 
             mass_yield = targ_proj.groupby(link_col)[weight_col].sum().rename("output_mass")
-            
-            proxy_geoms = orig_proj.geometry.copy()
-            zero_area_mask = proxy_geoms.area == 0
-            if zero_area_mask.any():
-                proxy_geoms.loc[zero_area_mask] = proxy_geoms[zero_area_mask].buffer(uncertainties[zero_area_mask])
-                
-            orig_proj['expected_mass'] = proxy_geoms.intersection(strict_bounds).area / proxy_geoms.area
+
+            if topology == "linestring":
+                orig_lengths = orig_proj.geometry.length
+                inter_lengths = orig_proj.geometry.intersection(strict_bounds).length
+                orig_proj['expected_mass'] = inter_lengths.div(orig_lengths.replace(0, np.nan)).fillna(0.0)
+            else:
+                proxy_geoms = orig_proj.geometry.copy()
+                zero_area_mask = proxy_geoms.area == 0
+                if zero_area_mask.any():
+                    proxy_geoms.loc[zero_area_mask] = proxy_geoms[zero_area_mask].buffer(uncertainties[zero_area_mask])
+
+                orig_proj['expected_mass'] = proxy_geoms.intersection(strict_bounds).area / proxy_geoms.area
+
             qa_df = orig_proj[['qa_zone', 'expected_mass']].join(mass_yield, how='left').fillna(0.0)
 
             interior_failures = qa_df[(qa_df['qa_zone'] == 'Interior') & (~np.isclose(qa_df['output_mass'], 1.0, atol=0.01))]
             interior_failures_idx = interior_failures.index.tolist()
-            
+
             boundary_failures = qa_df[(qa_df['qa_zone'] == 'Boundary') & (~np.isclose(qa_df['output_mass'], qa_df['expected_mass'], atol=0.02))]
             boundary_failures_idx = boundary_failures.index.tolist()
-
         # =====================================================================
         # 4. CHECK B: TOPOLOGICAL DRIFT (Classification)
         # =====================================================================

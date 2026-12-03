@@ -36,7 +36,6 @@ dependencies:
   - psutil
 
   # Pip-managed Packages & Backend Storage Drivers
-  - pip
   - pip:
       - scipy>=1.14.0
       - xarray>=2025.1.0

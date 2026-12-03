@@ -1,0 +1,67 @@
+name: bmc_conda_fix
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  # Base Python Runtime
+  - python=3.12
+  - pip
+
+  # Core Spatial & C++ Backed Engines
+  - gdal>=3.6.2
+  - rasterio>=1.4.0
+  - geopandas>=1.1.0
+  - shapely>=2.1.0
+  - pyproj>=3.6.0
+  - osmnx>=2.0.0
+
+  # S3 & Columnar Storage (from dump)
+  - s3fs
+  - boto3
+  - pyarrow
+  - fastparquet
+
+  # Data Science, Arrays & Storage Drivers
+  - numpy>=2.0.0
+  - pandas>=2.2.0
+  - scipy>=1.14.0
+  - sparse>=0.15.0
+  - xarray>=2025.1.0
+  - rioxarray>=0.22.0
+  - dask>=2025.1.0
+  - netcdf4>=1.7.0
+  - zarr>=2.18.0
+
+  # Spatial Analytics & EO Tools (from dump)
+  - python-duckdb>=1.0.0
+  - dask-geopandas
+  - pot
+  - libpysal
+  - esda
+  - xvec
+  - geocube
+  - odc-geo
+  - regionmask
+  - geodatasets
+
+  # Web Services & STAC/EO APIs (from dump)
+  - requests
+  - pystac
+  - pystac-client
+
+  # Notebooks, Plotting & Dev Tools (from dump — drop any you no longer use)
+  - jupyterlab
+  - bash_kernel
+  - folium
+  - seaborn
+  - pytest
+  - pylint
+  - memory_profiler
+  - snakeviz
+  - seedir
+  - pyyaml
+  - psutil
+
+  # Pip-only version requirement
+  - pip:
+    - pygbif>=0.7.0

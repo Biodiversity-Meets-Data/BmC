@@ -603,7 +603,10 @@ class vectorCube(vectorEngine, dataCube, ABC):
 
         # 2. Determine Spatial Weights for Additive Math 
         # Identify mapping fraction multipliers for mass preservation equations
-        fraction_col = next((c for c in ["areal_fraction", "fraction"] if c in data.columns), None)
+        fraction_col = next(
+            (c for c in ["areal_fraction", "length_fraction", "fraction"] if c in data.columns),
+            None,
+        )
         if fraction_col:
             log_execution(logger, f"Fractional geometries detected. Spatial multiplier: '{fraction_col}'.", logging.INFO)
             data['_base_weight'] = data[fraction_col]
