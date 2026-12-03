@@ -107,43 +107,27 @@ class osmCube(vectorCube):
         osm_cfg: Dict[str, Any],
         logger: Optional[logging.Logger] = None,
     ) -> gpd.GeoDataFrame:
-        """
-        Executes all configured OSM queries and merges the results.
-
-        Parameters
-        ----------
-        bbox : tuple
-            (west, south, east, north) in EPSG:4326.
-        osm_cfg : dict
-            The ``sources.osm`` block of the recipe.
-        logger : logging.Logger, optional
-            Logger instance for recording execution telemetry.
-
-        Returns
-        -------
-        geopandas.GeoDataFrame
-            All layers concatenated, with an ``osm_layer`` column. Empty if no
-            layer returned features.
-
-        Raises
-        ------
-        ValueError
-            If no queries are configured.
-        RuntimeError
-            If every query failed (as opposed to returning no features).
-        """
         queries = osm_cfg.get("queries", {})
         if not queries:
             raise ValueError("Recipe 'sources.osm.queries' is missing or empty.")
 
-        geometry_types = osm_cfg.get("geometry_types")
+        default_geom_types = osm_cfg.get("geometry_types")
+        layer_geom_map = osm_cfg.get("layer_geometry_types", {})
         attributes = osm_cfg.get("attributes")
 
         frames: List[gpd.GeoDataFrame] = []
         empty_layers: List[str] = []
         failed_layers: List[str] = []
 
-        for layer_name, tags in queries.items():
+        for layer_name, raw_query in queries.items():
+            # Support both classic {tag: values} and {"tags": {...}, "geometry_types": [...]}
+            if isinstance(raw_query, dict) and "tags" in raw_query:
+                tags = raw_query["tags"]
+                allowed_geoms = raw_query.get("geometry_types", default_geom_types)
+            else:
+                tags = raw_query
+                allowed_geoms = layer_geom_map.get(layer_name, default_geom_types)
+
             log_execution(logger, f"Fetching OSM layer '{layer_name}'...", logging.INFO)
 
             try:
@@ -161,27 +145,24 @@ class osmCube(vectorCube):
                 failed_layers.append(layer_name)
                 continue
 
-            # Keep only configured geometry types
-            if geometry_types:
-                gdf = gdf[gdf.geometry.geom_type.isin(geometry_types)].copy()
+            if allowed_geoms:
+                gdf = gdf[gdf.geometry.geom_type.isin(allowed_geoms)].copy()
 
             if gdf.empty:
                 log_execution(
                     logger,
-                    f"Layer '{layer_name}': features found, but none match geometry types {geometry_types}.",
+                    f"Layer '{layer_name}': features found, but none match geometry types {allowed_geoms}.",
                     logging.WARNING,
                 )
                 empty_layers.append(layer_name)
                 continue
 
-            # Keep only requested attributes that actually exist
             if attributes:
                 keep_cols = [c for c in attributes if c in gdf.columns]
                 if "geometry" not in keep_cols:
                     keep_cols.append("geometry")
                 gdf = gdf[keep_cols]
 
-            # Flatten OSMnx MultiIndex (element, id) into regular columns
             gdf = gdf.reset_index()
             gdf["osm_layer"] = layer_name
             frames.append(gdf)
@@ -204,15 +185,22 @@ class osmCube(vectorCube):
             geometry="geometry",
             crs="EPSG:4326",
         )
+        # Ensure list/dict tag values from OSM relations serialize cleanly to Parquet
+        for col in merged.columns:
+            if col != "geometry" and merged[col].dtype == "object":
+                merged[col] = merged[col].map(
+                    lambda v: str(v) if isinstance(v, (list, dict)) else v
+                )
         return merged
 
     def _cache_path(self, recipe: dict, bbox: Tuple[float, ...], osm_cfg: Dict[str, Any]) -> Path:
-        """Derives a deterministic GeoPackage path from the query configuration."""
+        """Derives a deterministic GeoParquet path (supports mixed LineString + Polygon)."""
         signature = json.dumps(
             {
                 "bbox": bbox,
                 "queries": osm_cfg.get("queries", {}),
                 "geometry_types": osm_cfg.get("geometry_types"),
+                "layer_geometry_types": osm_cfg.get("layer_geometry_types"),
                 "attributes": osm_cfg.get("attributes"),
             },
             sort_keys=True,
@@ -221,8 +209,8 @@ class osmCube(vectorCube):
         digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:12]
         target_dir = Path(recipe.get("base_dir", "./downloads")) / "osm"
         target_dir.mkdir(parents=True, exist_ok=True)
-        return target_dir / f"osm_{digest}.gpkg"
-
+        return target_dir / f"osm_{digest}.parquet"
+    
     # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
@@ -260,26 +248,28 @@ class osmCube(vectorCube):
         """
         osm_cfg = recipe.get("sources", {}).get("osm", {})
 
-        # 1./2. Pre-downloaded or user-supplied file
         source_path = downloaded_filepath or osm_cfg.get("local_file_path")
         if source_path and os.path.exists(source_path):
             log_execution(logger, f"Loading OSM data from {source_path}...", logging.INFO)
-            gdf = gpd.read_file(source_path)
+            gdf = (
+                gpd.read_parquet(source_path)
+                if str(source_path).lower().endswith((".parquet", ".geoparquet"))
+                else gpd.read_file(source_path)
+            )
             return gdf.to_crs("EPSG:4326") if gdf.crs else gdf.set_crs("EPSG:4326")
 
-        # 3./4. Cache or synchronous download
         bbox = self._extract_bbox(recipe)
         cache_file = self._cache_path(recipe, bbox, osm_cfg)
 
         if cache_file.exists():
             log_execution(logger, f"Loading cached OSM data from {cache_file}...", logging.INFO)
-            return gpd.read_file(cache_file)
+            return gpd.read_parquet(cache_file)
 
         log_execution(logger, "No pre-downloaded OSM file provided. Initiating download...", logging.WARNING)
         gdf = self._download_layers(bbox, osm_cfg, logger)
 
         if not gdf.empty:
-            gdf.to_file(cache_file, driver="GPKG")
+            gdf.to_parquet(cache_file)
             log_execution(logger, f"Saved {len(gdf):,} OSM features to {cache_file}.", logging.INFO)
 
         return gdf

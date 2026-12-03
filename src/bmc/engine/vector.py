@@ -895,91 +895,138 @@ class vectorEngine(baseGrid):
         logger: Optional[logging.Logger] = None,
     ) -> pd.DataFrame:
         """
-        Maps polygon datasets perfectly fracturing relative grid intersection weights indices configurations layouts logic grids structures configurations constraints output mapping matrix table vectors parameters constraints layout parameters output maps constraints grids structures mapping limits matrices limits mapping parameters matrix parameters limits lists mapped matrices grids output lists boundaries bounds parameters variables geometries shapes tables limits values limits matrix parameters mapping lists mappings structures.
+        Maps polygon datasets onto the master grid by shattering every polygon
+        along target cell boundaries and computing both its relative areal share
+        and physical metric area per intersected cell.
+
+        For geographic target grids (e.g., EPSG:4326), source and intersected
+        fragment areas are evaluated in Cylindrical Equal Area (EPSG:6933) so
+        that weights and square-meter yields remain distortion-free across latitudes.
 
         Parameters
         ----------
         source_gdf : geopandas.GeoDataFrame
-            Initial geometries lists constraints mappings structure bounds matrices mappings structures mapped bounds bounds mapped geometry formats matrices boundaries mapping mappings bounding mapping output logic boundaries grids mapped limits mapping limits parameters matrix output structure bounds.
+            Input vector layer containing Polygon or MultiPolygon geometries.
         target_grid_name : str
-            Grid ID string reference mapping geometry shapes intersections.
+            Key in ``GRID_REGISTRY`` identifying the master grid specification
+            (e.g., ``'EEA_100m'``, ``'EEA_1km'``).
         geom_column : str, default 'geometry'
-            Column containing dataset bounding boxes constraints polygons parameters matrices formats parameters matrices formats mappings.
+            Name of the geometry column in ``source_gdf`` to intersect against
+            the target grid.
         output_col : str, default 'grid_idx'
-            Grid index output allocation matrix formats string parameters configuration variables configurations mapping logic configurations setups logic mappings tables arrays logic.
+            Name of the output column storing deterministic global grid cell IDs.
         target_bbox : tuple of float, optional
-            Boundary list dimensions limits matrices forms constraints layouts tables lists limits matrix lists.
+            Pre-computed bounding box ``(minx, miny, maxx, maxy)`` in the target
+            grid CRS used to bound the template mesh. Defaults to the transformed
+            extent of ``source_gdf``.
         min_areal_fraction : float, default 1e-6
-            Lower mapping matrix threshold lists dropping empty array parameters structures.
+            Minimum share of a polygon's baseline area required to retain a cell
+            intersection fragment; suppresses floating-point boundary slivers.
         include_centroid_tracking : bool, default True
-            Adds mapped bounding matrix features forms constraints forms mapping limits matrix parameters constraints layouts geometry mapping.
+            If True, appends ``centroid_grid_idx`` identifying the target grid
+            cell nearest to each source polygon's centroid.
         logger : logging.Logger, optional
-            Event streaming string limit matrix layouts arrays output configurations forms matrix string structures limits logging constraints layouts formats parameters forms setups arrays maps logic arrays variables bounds matrices variables.
+            Pipeline logger for recording CRS reprojections and grid indexing.
 
         Returns
         -------
         pandas.DataFrame
-            Shattered fragments bounding box geometries geometries mapping setups setups arrays maps limitations mapping structures matrices formats parameters mapped setups arrays matrices shapes boundaries limitations parameters.
+            Relational mapping table with one row per ``(src_uid, grid_idx)`` pair
+            containing ``output_col``, ``src_uid``, ``centroid_grid_idx`` (when
+            ``include_centroid_tracking=True``), ``areal_fraction`` (share of the
+            source feature's total area inside the cell), ``area_m2`` (physical
+            intersection area in square meters), and all non-geometry source columns.
+
+        Raises
+        ------
+        ValueError
+            If ``geom_column`` is missing, contains null/empty geometries, holds
+            non-polygonal geometry types, or contains topologically invalid shapes.
         """
         # =====================================================================
         # 1. CRS VALIDATION AND GEOMETRY HYGIENE
         # =====================================================================
         target_crs = self.GRID_REGISTRY[target_grid_name]["crs"]
         source_gdf = self._ensure_crs(source_gdf, target_crs, logger)
-        self._validate_geom_column(source_gdf, geom_column, {"Polygon", "MultiPolygon"}, "map_polygon_to_template")
-    
-        if (~source_gdf[geom_column].is_valid).any():
-            raise ValueError("Topologically invalid geometries detected.")
-    
-        from pyproj import CRS as _CRS
-        from geopandas.array import GeometryDtype as _GeometryDtype
-        
-        is_geographic_grid = _CRS.from_user_input(target_crs).is_geographic
-        EQUAL_AREA_CRS = "EPSG:6933" 
 
-        geometry_cols = [c for c in source_gdf.columns if isinstance(source_gdf[c].dtype, _GeometryDtype)]
-        preserve_cols = [c for c in source_gdf.columns if c not in geometry_cols]
-        result_columns = [output_col, "src_uid"] + (["centroid_grid_idx"] if include_centroid_tracking else []) + ["areal_fraction"] + preserve_cols
-    
+        # Ensure secondary geometry columns match target_crs when geom_column != active geometry
+        if geom_column in source_gdf.columns and geom_column != source_gdf.geometry.name:
+            sec_crs = getattr(source_gdf[geom_column], "crs", None)
+            if sec_crs is not None and CRS.from_user_input(sec_crs) != CRS.from_user_input(target_crs):
+                source_gdf = source_gdf.copy()
+                source_gdf[geom_column] = source_gdf[geom_column].to_crs(target_crs)
+
+        # Identify non-geometry attributes to carry forward into the relational output
+        preserve_cols = [
+            c for c in source_gdf.columns
+            if not isinstance(source_gdf[c].dtype, gpd.array.GeometryDtype)
+        ]
+        result_columns = (
+            [output_col, "src_uid"]
+            + (["centroid_grid_idx"] if include_centroid_tracking else [])
+            + ["areal_fraction", "area_m2"]
+            + preserve_cols
+        )
+
+        # Validate geometry column existence, types, and topological validity
+        self._validate_geom_column(
+            source_gdf, geom_column, {"Polygon", "MultiPolygon"}, "map_polygon_to_template"
+        )
+        if (~source_gdf[geom_column].is_valid).any():
+            raise ValueError("Topologically invalid geometries detected in 'map_polygon_to_template'.")
+
         if source_gdf.empty:
             return pd.DataFrame(columns=result_columns)
-    
+
         # =====================================================================
         # 2. BUILD PRISTINE TARGET GRID MESH
         # =====================================================================
+        geom_bounds = gpd.GeoSeries(source_gdf[geom_column], crs=target_crs).total_bounds
         target_grid_gdf, _, res = self._build_target_grid(
             target_grid_name=target_grid_name,
-            source_crs=source_gdf.crs,
-            source_bounds=source_gdf.total_bounds,
+            source_crs=target_crs,
+            source_bounds=geom_bounds,
             target_bbox=target_bbox,
             logger=logger,
         )
 
+        # Replace local 0..N mesh indices with deterministic global master grid IDs
         grid_centroids = target_grid_gdf.geometry.centroid
         target_grid_gdf["grid_idx"] = self.calculate_deterministic_global_indices(
             x_coords=grid_centroids.x.values,
             y_coords=grid_centroids.y.values,
             grid_name=target_grid_name,
-            logger=logger
+            logger=logger,
         )
-    
+
         # =====================================================================
-        # 3. CALCULATE PRE-INTERSECT BASELINE AREAS
+        # 3. CALCULATE PRE-INTERSECT BASELINE AREAS (METRIC m^2)
         # =====================================================================
         _uid_col = "_map_poly_src_uid_tmp"
         _area_col = "_map_poly_source_area_tmp"
-    
-        source_df = source_gdf.copy()
-        source_df[_uid_col] = source_df.index
-        source_df = source_df.set_geometry(geom_column, crs=source_gdf.crs)
-        
-        if is_geographic_grid:
-            source_df[_area_col] = source_df.to_crs(EQUAL_AREA_CRS).geometry.area
-        else:
-            source_df[_area_col] = source_df.geometry.area
-    
+
+        is_geographic_grid = CRS.from_user_input(target_crs).is_geographic
+        equal_area_crs = "EPSG:6933"  # World Cylindrical Equal Area (units: meters)
+
+        def _compute_metric_area(gdf_: gpd.GeoDataFrame) -> pd.Series:
+            """Computes planar area in m^2, reprojecting geographic grids to EPSG:6933."""
+            return (
+                gdf_.to_crs(equal_area_crs).geometry.area
+                if is_geographic_grid
+                else gdf_.geometry.area
+            )
+
+        # Isolate only the UID, baseline area, and target geometry for lightweight overlays
+        source_df = source_gdf[[geom_column]].copy()
+        source_df[_uid_col] = source_gdf.index
+        source_df = source_df.set_geometry(geom_column, crs=target_crs)
+        source_df[_area_col] = _compute_metric_area(source_df)
+
+        # Drop degenerate zero-area polygons to avoid division-by-zero in fractional weights
         source_df = source_df[source_df[_area_col] > 0]
-    
+        if source_df.empty:
+            return pd.DataFrame(columns=result_columns)
+
         # =====================================================================
         # 4. TRACK ORIGINAL CENTROIDS
         # =====================================================================
@@ -994,14 +1041,14 @@ class vectorEngine(baseGrid):
                 grid_idx_values=target_grid_gdf["grid_idx"].values,
                 res=res,
             )
-    
+
         # =====================================================================
-        # 5. BATCHED INTERSECTION (SHATTERING)
+        # 5. BATCHED INTERSECTION (POLYGON SHATTERING AT CELL BORDERS)
         # =====================================================================
         chunk_size = 10000
         num_chunks = math.ceil(len(source_df) / chunk_size)
         intersections_list = []
-        
+
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*keep_geom_type.*")
             for i in range(num_chunks):
@@ -1010,46 +1057,48 @@ class vectorEngine(baseGrid):
                     chunk[[_uid_col, _area_col, geom_column]],
                     target_grid_gdf,
                     how="intersection",
+                    keep_geom_type=True,  # Discards 0D point / 1D edge boundary touches
                 )
                 if not intersection_chunk.empty:
                     intersections_list.append(intersection_chunk)
                 del chunk, intersection_chunk
                 gc.collect()
-    
+
         if not intersections_list:
             return pd.DataFrame(columns=result_columns)
-            
-        intersections = pd.concat(intersections_list, ignore_index=True)
-    
-        # =====================================================================
-        # 6. CALCULATE FRACTIONAL YIELDS
-        # =====================================================================
-        if is_geographic_grid:
-            intersections["intersect_area"] = intersections.to_crs(EQUAL_AREA_CRS).geometry.area
-        else:
-            intersections["intersect_area"] = intersections.geometry.area
 
-        intersections["areal_fraction"] = intersections["intersect_area"] / intersections[_area_col]
-        intersections = intersections[intersections["areal_fraction"] > min_areal_fraction]
-    
+        intersections = pd.concat(intersections_list, ignore_index=True)
+
+        # =====================================================================
+        # 6. CALCULATE METRIC AREAS & FRACTIONAL YIELDS
+        # =====================================================================
+        intersections["area_m2"] = _compute_metric_area(intersections)
+        intersections["areal_fraction"] = intersections["area_m2"] / intersections[_area_col]
         intersections = intersections.rename(columns={"grid_idx": output_col})
-    
+
+        # Sum multi-part fragments of the same feature within the same cell before sliver filtering
+        result = (
+            intersections.groupby([_uid_col, output_col], as_index=False)[["areal_fraction", "area_m2"]]
+            .sum()
+        )
+        result = result[result["areal_fraction"] > min_areal_fraction]
+        if result.empty:
+            return pd.DataFrame(columns=result_columns)
+
         # =====================================================================
-        # 7. SCHEMA FORMATTING
+        # 7. SCHEMA FORMATTING & ATTRIBUTE RE-ATTACHMENT
         # =====================================================================
-        result = intersections[[_uid_col, output_col, "areal_fraction"]]
         if include_centroid_tracking:
             result = result.merge(centroid_mapping, on=_uid_col, how="left")
-            
-        result = result.merge(
-            source_gdf[preserve_cols].reset_index().rename(columns={source_gdf.index.name or "index": _uid_col}),
-            on=_uid_col,
-            how="left",
-        )
-        
+
+        # Attach preserved attributes directly via index assignment (avoids reset_index column collisions)
+        source_meta = source_gdf[preserve_cols].copy()
+        source_meta[_uid_col] = source_gdf.index
+        result = result.merge(source_meta, on=_uid_col, how="left")
+
         result = result.rename(columns={_uid_col: "src_uid"}).reset_index(drop=True)
         return result[result_columns]
-
+    
     def map_linestring_to_template(
         self,
         source_gdf: gpd.GeoDataFrame,
@@ -1208,6 +1257,101 @@ class vectorEngine(baseGrid):
         )
         result = result.rename(columns={_uid_col: "src_uid"}).reset_index(drop=True)
         return result[result_columns]    
+
+    def map_mixed_to_template(
+        self,
+        source_gdf: gpd.GeoDataFrame,
+        target_grid_name: str,
+        geom_column: str = "geometry",
+        output_col: str = "grid_idx",
+        point_method: str = "intersect",
+        target_bbox: Optional[Tuple[float, float, float, float]] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> pd.DataFrame:
+        """
+        Routes mixed LineString, Polygon, and Point features to their respective
+        template mappers and unifies weights ('fraction', 'length_m', 'area_m2').
+        """
+        preserve_cols = [
+            c for c in source_gdf.columns
+            if not isinstance(source_gdf[c].dtype, gpd.array.GeometryDtype)
+        ]
+        frames = []
+
+        # 1. LineStrings / MultiLineStrings
+        line_gdf = source_gdf[source_gdf[geom_column].geom_type.isin(["LineString", "MultiLineString"])]
+        if not line_gdf.empty:
+            line_df = self.map_linestring_to_template(
+                source_gdf=line_gdf,
+                target_grid_name=target_grid_name,
+                geom_column=geom_column,
+                output_col=output_col,
+                target_bbox=target_bbox,
+                logger=logger,
+            )
+            line_df["fraction"] = line_df["length_fraction"]
+            line_df["area_m2"] = 0.0
+            line_df["geom_family"] = "line"
+            frames.append(line_df)
+
+        # 2. Polygons / MultiPolygons
+        poly_gdf = source_gdf[source_gdf[geom_column].geom_type.isin(["Polygon", "MultiPolygon"])]
+        if not poly_gdf.empty:
+            poly_df = self.map_polygon_to_template(
+                source_gdf=poly_gdf,
+                target_grid_name=target_grid_name,
+                geom_column=geom_column,
+                output_col=output_col,
+                target_bbox=target_bbox,
+                logger=logger,
+            )
+            poly_df["fraction"] = poly_df["areal_fraction"]
+            poly_df["length_m"] = 0.0
+            poly_df["geom_family"] = "polygon"
+            frames.append(poly_df)
+
+        # 3. Points / MultiPoints (optional)
+        pt_gdf = source_gdf[source_gdf[geom_column].geom_type.isin(["Point", "MultiPoint"])]
+        if not pt_gdf.empty:
+            pt_exploded = pt_gdf.explode(index_parts=False)
+            part_counts = pt_exploded.index.value_counts()
+            pt_reset = pt_exploded.reset_index().rename(
+                columns={pt_exploded.index.name or "index": "_orig_src_uid"}
+            )
+            mapped_pts = self.map_points_to_template(
+                source_gdf=pt_reset,
+                target_grid_name=target_grid_name,
+                geom_column=geom_column,
+                output_col=output_col,
+                method=point_method,
+                target_bbox=target_bbox,
+                logger=logger,
+            ).dropna(subset=[output_col]).copy()
+
+            if not mapped_pts.empty:
+                mapped_pts[output_col] = mapped_pts[output_col].astype("int64")
+                mapped_pts["src_uid"] = mapped_pts["_orig_src_uid"]
+                mapped_pts["centroid_grid_idx"] = mapped_pts[output_col]
+                mapped_pts["fraction"] = 1.0 / mapped_pts["src_uid"].map(part_counts)
+                pt_weights = mapped_pts.groupby(
+                    ["src_uid", output_col, "centroid_grid_idx"], as_index=False
+                )["fraction"].sum()
+                pt_meta = pt_gdf[preserve_cols].reset_index().rename(
+                    columns={pt_gdf.index.name or "index": "src_uid"}
+                )
+                pt_df = pt_weights.merge(pt_meta, on="src_uid", how="left")
+                pt_df["length_m"] = 0.0
+                pt_df["area_m2"] = 0.0
+                pt_df["geom_family"] = "point"
+                frames.append(pt_df)
+
+        base_cols = [output_col, "src_uid", "centroid_grid_idx", "geom_family", "fraction", "length_m", "area_m2"]
+        if not frames:
+            return pd.DataFrame(columns=base_cols + preserve_cols)
+
+        combined = pd.concat(frames, ignore_index=True)
+        ordered_cols = base_cols + [c for c in combined.columns if c not in base_cols]
+        return combined[ordered_cols]
     
     def map_cellCollection_to_template(
         self, 
@@ -1358,14 +1502,11 @@ class vectorEngine(baseGrid):
         # =====================================================================
         if mapping_mode == "fractional":
             weight_col = next(
-                (c for c in ("areal_fraction", "length_fraction", "fraction") if c in targ_proj.columns),
+                (c for c in ("fraction", "areal_fraction", "length_fraction") if c in targ_proj.columns),
                 None,
             )
             if weight_col is None:
-                raise KeyError(
-                    f"No fractional weight column found in transformed data. "
-                    f"Available columns: {list(targ_proj.columns)}"
-                )
+                raise KeyError(f"No fractional weight column found in: {list(targ_proj.columns)}")
 
             link_col = 'src_uid' if 'src_uid' in targ_proj.columns else targ_proj.index.name or 'src_uid'
             if link_col not in targ_proj.columns:
@@ -1373,18 +1514,31 @@ class vectorEngine(baseGrid):
 
             mass_yield = targ_proj.groupby(link_col)[weight_col].sum().rename("output_mass")
 
-            if topology == "linestring":
-                orig_lengths = orig_proj.geometry.length
-                inter_lengths = orig_proj.geometry.intersection(strict_bounds).length
-                orig_proj['expected_mass'] = inter_lengths.div(orig_lengths.replace(0, np.nan)).fillna(0.0)
-            else:
-                proxy_geoms = orig_proj.geometry.copy()
-                zero_area_mask = proxy_geoms.area == 0
-                if zero_area_mask.any():
-                    proxy_geoms.loc[zero_area_mask] = proxy_geoms[zero_area_mask].buffer(uncertainties[zero_area_mask])
+            gtypes = orig_proj.geometry.geom_type
+            is_line = gtypes.isin(["LineString", "MultiLineString"])
+            is_poly = gtypes.isin(["Polygon", "MultiPolygon"])
+            is_pt = gtypes.isin(["Point", "MultiPoint"])
 
-                orig_proj['expected_mass'] = proxy_geoms.intersection(strict_bounds).area / proxy_geoms.area
+            expected = pd.Series(0.0, index=orig_proj.index, dtype=float)
+            if is_line.any():
+                orig_l = orig_proj.loc[is_line].geometry.length.replace(0, np.nan)
+                inter_l = orig_proj.loc[is_line].geometry.intersection(strict_bounds).length
+                expected.loc[is_line] = (inter_l / orig_l).fillna(0.0)
+            if is_poly.any():
+                orig_a = orig_proj.loc[is_poly].geometry.area.replace(0, np.nan)
+                inter_a = orig_proj.loc[is_poly].geometry.intersection(strict_bounds).area
+                expected.loc[is_poly] = (inter_a / orig_a).fillna(0.0)
+            if is_pt.any():
+                has_u = uncertainties.loc[is_pt] > 0
+                if (~has_u).any():
+                    idx_exact = expected.loc[is_pt].index[~has_u]
+                    expected.loc[idx_exact] = orig_proj.loc[idx_exact].geometry.within(strict_bounds).astype(float)
+                if has_u.any():
+                    idx_buf = expected.loc[is_pt].index[has_u]
+                    buf_g = orig_proj.loc[idx_buf].geometry.buffer(uncertainties.loc[idx_buf])
+                    expected.loc[idx_buf] = (buf_g.intersection(strict_bounds).area / buf_g.area).fillna(0.0)
 
+            orig_proj['expected_mass'] = expected
             qa_df = orig_proj[['qa_zone', 'expected_mass']].join(mass_yield, how='left').fillna(0.0)
 
             interior_failures = qa_df[(qa_df['qa_zone'] == 'Interior') & (~np.isclose(qa_df['output_mass'], 1.0, atol=0.01))]
