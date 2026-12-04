@@ -426,6 +426,16 @@ class vectorCube(vectorEngine, dataCube, ABC):
                     target_bbox=target_bbox,
                     logger=logger
                 )
+            elif topology == "mixed":
+                transformed_data = self.map_mixed_to_template(
+                    source_gdf=sanitized_gdf,
+                    target_grid_name=target_grid_key,
+                    geom_column="geometry",
+                    output_col="grid_idx",
+                    point_method=spatial_method,
+                    target_bbox=target_bbox,
+                    logger=logger
+                )
             else:
                 raise ValueError(f"Unsupported topology '{topology}' specified in recipe.")
 
@@ -604,7 +614,7 @@ class vectorCube(vectorEngine, dataCube, ABC):
         # 2. Determine Spatial Weights for Additive Math 
         # Identify mapping fraction multipliers for mass preservation equations
         fraction_col = next(
-            (c for c in ["areal_fraction", "length_fraction", "fraction"] if c in data.columns),
+            (c for c in ["fraction", "areal_fraction", "length_fraction"] if c in data.columns),
             None,
         )
         if fraction_col:
