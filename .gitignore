@@ -1,4 +1,5 @@
 data/
+build/
 scripts/dev_notebooks/
 *~
 *.tif
@@ -15,6 +16,11 @@ scripts/dev_notebooks/
 *.parquet
 .ipynb_checkpoints/
 *.egg-info/
+
+# PyCharm
+.idea
+*.iml
+
 __pycache__/
 
 # EXCEPTIONS: Allow CSVs in the meta directory
