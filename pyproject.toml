@@ -22,4 +22,8 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"bmc.meta" = ["chelsa/chelsa_catalog.parquet"]
+"bmc.meta" = [
+    "chelsa/chelsa_catalog.parquet",
+    "clms/*.parquet",
+    "clms/local/*.parquet",
+]
