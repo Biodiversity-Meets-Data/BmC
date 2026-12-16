@@ -138,20 +138,8 @@ class vectorEngine(baseGrid):
         # =========================================================================
         # 4. GEOMETRY GENERATION
         # =========================================================================
-        if output_type == "point":
+        if output_type in ("point", "point_cloud"):
             return gdf
-
-        if output_type == "point_cloud":
-            cfg = point_cloud_config or {}
-            return self.generate_spatial_point_clouds(
-                gdf=gdf,
-                n_passes=cfg.get("n_passes", 30),
-                uncertainty_col=uncert_col,
-                output_col=cfg.get("output_col", "point_cloud"),
-                distribution=cfg.get("distribution", "gaussian"),
-                random_state=cfg.get("random_state", None),
-                logger=logger,
-            )
 
         # Polygon processing with buffering logic
         gdf[uncert_col] = gdf[uncert_col].fillna(0).clip(lower=0)
@@ -882,7 +870,264 @@ class vectorEngine(baseGrid):
             how="left",
         )
         return result_df.reset_index(drop=True)[result_columns]
-        
+
+    def map_point_cloud_streaming(
+        self,
+        source_gdf: gpd.GeoDataFrame,
+        target_grid_name: str,
+        uncertainty_col: str = "coordinateuncertaintyinmeters",
+        n_passes: int = 30,
+        distribution: str = "gaussian",
+        random_state: Optional[int] = None,
+        output_col: str = "grid_idx",
+        mode: str = "fractional",
+        fraction_col: str = "fraction",
+        target_bbox: Optional[Tuple[float, float, float, float]] = None,
+        chunk_size: int = 50_000,
+        output_parquet_path: Optional[str] = None,
+        return_skinny: bool = True,
+        logger: Optional[logging.Logger] = None,
+    ) -> Union[gpd.GeoDataFrame, pd.DataFrame, str]:
+        """
+        High-throughput Monte Carlo point-cloud mapper using analytical grid indexing,
+        single-pass projection, interior short-circuiting, and optional Parquet streaming.
+        """
+        from pyproj import Transformer
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if mode not in ("fractional", "classify"):
+            raise ValueError("mode must be 'fractional' or 'classify'.")
+        if distribution not in ("gaussian", "uniform"):
+            raise ValueError("distribution must be 'uniform' or 'gaussian'.")
+
+        if source_gdf.empty:
+            if mode == "classify":
+                res_df = source_gdf.copy()
+                res_df[output_col] = pd.array([], dtype="Int64")
+                res_df["src_grid_idx"] = pd.array([], dtype="Int64")
+                return res_df
+            return pd.DataFrame(columns=[output_col, "src_grid_idx", fraction_col, "src_uid"])
+
+        spec = self.GRID_REGISTRY[target_grid_name]
+        target_crs = spec["crs"]
+        res = float(spec["resolution"])
+        master_minx, _, _, master_maxy = spec["bounds"]
+        target_is_projected = CRS.from_user_input(target_crs).is_projected
+
+        source_crs = source_gdf.crs
+        needs_reproj = CRS.from_user_input(source_crs) != CRS.from_user_input(target_crs)
+        transformer = (
+            Transformer.from_crs(source_crs, target_crs, always_xy=True)
+            if needs_reproj else None
+        )
+
+        # 1. Extract base coordinates and uncertainties once
+        n_features = len(source_gdf)
+        all_uids = source_gdf.index.values.astype(np.int64)
+        raw_x = source_gdf.geometry.x.values.astype(np.float64)
+        raw_y = source_gdf.geometry.y.values.astype(np.float64)
+        if uncertainty_col and uncertainty_col in source_gdf.columns:
+            all_uncert = np.clip(
+                source_gdf[uncertainty_col].fillna(0).values.astype(np.float32), 0.0, None
+            )
+        else:
+            all_uncert = np.zeros(n_features, dtype=np.float32)
+
+        # Project base points ONCE into target_crs
+        base_tx, base_ty = transformer.transform(raw_x, raw_y) if transformer else (raw_x, raw_y)
+
+        # 2. Snapped grid bounds (matches _build_target_grid without creating polygons)
+        if target_bbox is not None:
+            dst_bbox = target_bbox
+        else:
+            dst_bbox = (
+                float(np.nanmin(base_tx)), float(np.nanmin(base_ty)),
+                float(np.nanmax(base_tx)), float(np.nanmax(base_ty)),
+            )
+        template_da, _ = self.create_aligned_raster_template(dst_bbox, target_grid_name)
+        half_res = res / 2.0
+        minx = float(template_da.x.values.min()) - half_res
+        maxx = float(template_da.x.values.max()) + half_res
+        miny = float(template_da.y.values.min()) - half_res
+        maxy = float(template_da.y.values.max()) + half_res
+        del template_da
+
+        # 3. Compute src_grid_idx for original points
+        in_bbox = (base_tx >= minx) & (base_tx <= maxx) & (base_ty >= miny) & (base_ty <= maxy)
+        src_grid_ids = np.full(n_features, -1, dtype=np.int64)
+        if in_bbox.any():
+            src_grid_ids[in_bbox] = self.calculate_deterministic_global_indices(
+                x_coords=base_tx[in_bbox],
+                y_coords=base_ty[in_bbox],
+                grid_name=target_grid_name,
+                logger=None,
+            )
+
+        # 4. Short-circuit points that cannot cross a cell boundary (projected metric grids)
+        if target_is_projected:
+            # Uniform: exact radius; Gaussian (sigma=u/3): 4.5*sigma = 1.5*u (~99.996% mass)
+            reach = all_uncert if distribution == "uniform" else (all_uncert * np.float32(1.5))
+
+            dx_left = (base_tx - master_minx) % res
+            dy_top = (master_maxy - base_ty) % res
+            min_edge_dist = np.minimum(
+                np.minimum(dx_left, res - dx_left),
+                np.minimum(dy_top, res - dy_top),
+            )
+
+            # Strictly inside a cell (and therefore inside the snapped grid bbox)
+            is_deterministic = in_bbox & ((all_uncert == 0) | (reach < min_edge_dist))
+
+            # Outside bbox and too far away to ever scatter inside
+            dist_to_bbox = np.hypot(
+                np.maximum(0.0, np.maximum(minx - base_tx, base_tx - maxx)),
+                np.maximum(0.0, np.maximum(miny - base_ty, base_ty - maxy)),
+            )
+            is_unreachable = (~in_bbox) & (dist_to_bbox > reach)
+            mc_indices = np.flatnonzero(~is_deterministic & ~is_unreachable)
+        else:
+            is_deterministic = in_bbox & (all_uncert == 0)
+            mc_indices = np.flatnonzero(~is_deterministic)
+
+        log_execution(
+            logger,
+            f"Point cloud short-circuit: {is_deterministic.sum():,} deterministic, "
+            f"{len(mc_indices):,} requiring Monte Carlo ({n_passes} passes).",
+            logging.INFO,
+        )
+
+        # Helper to emit a batch either to disk (ParquetWriter) or in-memory list
+        writer = None
+        chunks_out = []
+        schema = pa.schema([
+            (output_col, pa.int64()),
+            ("src_grid_idx", pa.int64()),
+            (fraction_col, pa.float32()),
+            ("src_uid", pa.int64()),
+        ])
+
+        def _emit(df_chunk: pd.DataFrame):
+            nonlocal writer
+            if df_chunk.empty:
+                return
+            if output_parquet_path and mode == "fractional":
+                table = pa.Table.from_pandas(df_chunk, schema=schema, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(output_parquet_path, schema, compression="snappy")
+                writer.write_table(table)
+            else:
+                chunks_out.append(df_chunk)
+
+        # 5. Emit deterministic interior points immediately (no RNG needed)
+        det_idx = np.flatnonzero(is_deterministic)
+        if len(det_idx) > 0:
+            _emit(pd.DataFrame({
+                output_col: src_grid_ids[det_idx],
+                "src_grid_idx": src_grid_ids[det_idx],
+                fraction_col: np.ones(len(det_idx), dtype=np.float32),
+                "src_uid": all_uids[det_idx],
+            }))
+
+        # 6. Stream Monte Carlo only on boundary/uncertain points
+        rng = np.random.default_rng(random_state)
+        num_chunks = math.ceil(len(mc_indices) / chunk_size)
+        inv_passes = np.float32(1.0 / n_passes)
+
+        for i in range(num_chunks):
+            idx = mc_indices[i * chunk_size : (i + 1) * chunk_size]
+            c_expanded = len(idx) * n_passes
+
+            c_uids = np.repeat(all_uids[idx], n_passes)
+            c_uncert = np.repeat(all_uncert[idx], n_passes)
+
+            # True float32 random draws (50% less peak RAM than float64->astype)
+            if distribution == "uniform":
+                angles = rng.random(c_expanded, dtype=np.float32) * np.float32(2.0 * np.pi)
+                radii = c_uncert * np.sqrt(rng.random(c_expanded, dtype=np.float32))
+                dx = radii * np.cos(angles)
+                dy = radii * np.sin(angles)
+                del angles, radii
+            else:
+                sigma = c_uncert * np.float32(1.0 / 3.0)
+                dx = rng.standard_normal(c_expanded, dtype=np.float32) * sigma
+                dy = rng.standard_normal(c_expanded, dtype=np.float32) * sigma
+                del sigma
+
+            if target_is_projected:
+                tx = np.repeat(base_tx[idx], n_passes) + dx
+                ty = np.repeat(base_ty[idx], n_passes) + dy
+            else:
+                c_x = np.repeat(base_tx[idx], n_passes)
+                c_y = np.repeat(base_ty[idx], n_passes)
+                lat_scale = np.clip(c_y, -89.9, 89.9)
+                tx = ((c_x + dx / (111320.0 * np.cos(np.radians(lat_scale))) + 180.0) % 360.0) - 180.0
+                ty = c_y + dy / 111320.0
+                del c_x, c_y, lat_scale
+            del c_uncert, dx, dy
+
+            valid = (tx >= minx) & (tx <= maxx) & (ty >= miny) & (ty <= maxy)
+            if not valid.any():
+                del c_uids, tx, ty, valid
+                continue
+
+            valid_uids = c_uids[valid]
+            grid_ids = self.calculate_deterministic_global_indices(
+                x_coords=tx[valid],
+                y_coords=ty[valid],
+                grid_name=target_grid_name,
+                logger=None,
+            )
+            del c_uids, tx, ty, valid
+
+            # Aggregate (src_uid, grid_idx) per chunk
+            grouped = (
+                pd.DataFrame({"src_uid": valid_uids, output_col: grid_ids})
+                .groupby(["src_uid", output_col], sort=False)
+                .size()
+                .reset_index(name="pt_count")
+            )
+            del valid_uids, grid_ids
+
+            # Map src_grid_idx via fast positional lookup
+            chunk_src_map = pd.Series(src_grid_ids[idx], index=all_uids[idx])
+            grouped["src_grid_idx"] = grouped["src_uid"].map(chunk_src_map).astype(np.int64)
+            grouped[fraction_col] = grouped["pt_count"].values.astype(np.float32) * inv_passes
+            _emit(grouped[[output_col, "src_grid_idx", fraction_col, "src_uid"]])
+
+        if writer is not None:
+            writer.close()
+            return output_parquet_path
+
+        counts = (
+            pd.concat(chunks_out, ignore_index=True)
+            if chunks_out
+            else pd.DataFrame(columns=[output_col, "src_grid_idx", fraction_col, "src_uid"])
+        )
+
+        if mode == "classify":
+            best = (
+                counts.sort_values(by=["src_uid", fraction_col, output_col], ascending=[True, False, True], kind="mergesort")
+                .drop_duplicates(subset=["src_uid"])
+                .set_index("src_uid")[output_col]
+            )
+            result_gdf = source_gdf.copy()
+            result_gdf[output_col] = result_gdf.index.map(best).astype("Int64")
+            result_gdf["src_grid_idx"] = pd.Series(src_grid_ids, index=all_uids).replace(-1, pd.NA).astype("Int64")
+            if "point_cloud" in result_gdf.columns and result_gdf.geometry.name != "point_cloud":
+                result_gdf = result_gdf.drop(columns=["point_cloud"])
+            return result_gdf
+
+        if return_skinny:
+            return counts
+
+        # Optional legacy path (only safe for smaller datasets)
+        geometry_cols = [c for c in source_gdf.columns if isinstance(source_gdf[c].dtype, gpd.array.GeometryDtype)]
+        preserve_cols = [c for c in source_gdf.columns if c not in geometry_cols]
+        source_meta = source_gdf[preserve_cols].copy()
+        source_meta["src_uid"] = source_gdf.index
+        return counts.merge(source_meta, on="src_uid", how="left")
+
     def map_polygon_to_template(
         self,
         source_gdf: gpd.GeoDataFrame,
@@ -1462,29 +1707,33 @@ class vectorEngine(baseGrid):
         cell_diagonal = math.sqrt(2 * (res_meters ** 2))
 
         # =====================================================================
-        # 2. SPATIAL SETUP
+        # 2. SPATIAL SETUP (Updated to allow streamed Parquet filepaths)
         # =====================================================================
+        is_streamed_parquet = isinstance(targ_gdf, str)
+
         if orig_gdf.crs.to_epsg() == 4326:
             proj_crs = orig_gdf.estimate_utm_crs()
             orig_proj = orig_gdf.to_crs(proj_crs)
-            targ_proj = targ_gdf.to_crs(proj_crs) if isinstance(targ_gdf, gpd.GeoDataFrame) and not targ_gdf.empty else targ_gdf.copy()
+            if is_streamed_parquet:
+                targ_proj = targ_gdf
+            elif isinstance(targ_gdf, gpd.GeoDataFrame) and not targ_gdf.empty:
+                targ_proj = targ_gdf.to_crs(proj_crs)
+            else:
+                targ_proj = targ_gdf.copy()
         else:
             orig_proj = orig_gdf.copy()
-            targ_proj = targ_gdf.copy()
+            targ_proj = targ_gdf if is_streamed_parquet else targ_gdf.copy()
             proj_crs = orig_proj.crs
 
         bbox_poly = box(*target_bbox)
         bbox_gdf = gpd.GeoDataFrame({'geometry': [bbox_poly]}, crs="EPSG:4326").to_crs(proj_crs)
         strict_bounds = bbox_gdf.geometry.iloc[0]
 
-        # 1. Look for an uncertainty column
         uncert_col = next((c for c in orig_proj.columns if 'uncertainty' in c.lower()), None)
 
         if uncert_col and uncert_col in orig_proj.columns:
-            # GBIF Scenario: Column exists, fill missing records with the recipe's default
             uncertainties = orig_proj[uncert_col].fillna(default_uncert).astype(float)
         else:
-            # OSM/Strict Vector Scenario: No uncertainty attribute exists, assume absolute precision (0.0)
             uncertainties = pd.Series(0.0, index=orig_proj.index, dtype=float)
         
         dist_to_boundary = orig_proj.geometry.distance(strict_bounds.exterior)
@@ -1498,21 +1747,35 @@ class vectorEngine(baseGrid):
         interior_failures_idx, boundary_failures_idx, drift_failures_idx = [], [], []
 
         # =====================================================================
-        # 3. CHECK A: CONSERVATION OF MASS (Fractional Mapping)
+        # 3. CHECK A: CONSERVATION OF MASS (Out-of-core DuckDB + Boundary-only buffer)
         # =====================================================================
         if mapping_mode == "fractional":
-            weight_col = next(
-                (c for c in ("fraction", "areal_fraction", "length_fraction") if c in targ_proj.columns),
-                None,
-            )
-            if weight_col is None:
-                raise KeyError(f"No fractional weight column found in: {list(targ_proj.columns)}")
+            if is_streamed_parquet:
+                import duckdb
+                mass_yield = (
+                    duckdb.query(
+                        f"SELECT src_uid, SUM(fraction) AS output_mass "
+                        f"FROM read_parquet('{targ_proj}') GROUP BY src_uid"
+                    )
+                    .df()
+                    .set_index("src_uid")["output_mass"]
+                )
+            else:
+                weight_col = next(
+                    (c for c in ("areal_fraction", "length_fraction", "fraction") if c in targ_proj.columns),
+                    None,
+                )
+                if weight_col is None:
+                    raise KeyError(
+                        f"No fractional weight column found in transformed data. "
+                        f"Available columns: {list(targ_proj.columns)}"
+                    )
 
-            link_col = 'src_uid' if 'src_uid' in targ_proj.columns else targ_proj.index.name or 'src_uid'
-            if link_col not in targ_proj.columns:
-                targ_proj['src_uid'] = targ_proj.index
+                link_col = 'src_uid' if 'src_uid' in targ_proj.columns else targ_proj.index.name or 'src_uid'
+                if link_col not in targ_proj.columns:
+                    targ_proj['src_uid'] = targ_proj.index
 
-            mass_yield = targ_proj.groupby(link_col)[weight_col].sum().rename("output_mass")
+                mass_yield = targ_proj.groupby(link_col)[weight_col].sum().rename("output_mass")
 
             gtypes = orig_proj.geometry.geom_type
             is_line = gtypes.isin(["LineString", "MultiLineString"])
@@ -1546,6 +1809,7 @@ class vectorEngine(baseGrid):
 
             boundary_failures = qa_df[(qa_df['qa_zone'] == 'Boundary') & (~np.isclose(qa_df['output_mass'], qa_df['expected_mass'], atol=0.02))]
             boundary_failures_idx = boundary_failures.index.tolist()
+
         # =====================================================================
         # 4. CHECK B: TOPOLOGICAL DRIFT (Classification)
         # =====================================================================

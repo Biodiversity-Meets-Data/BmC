@@ -71,10 +71,48 @@ class rasterCube(rasterEngine, dataCube, ABC):
     """  
     def __init__(self):
         super().__init__()
+        self._last_remote_io_ts: Dict[str, float] = {}
 
     #################################
     # Interface & helper functions  #
     #################################
+
+    def _get_host_key(self, sample_path: str, provider_id: Optional[str]) -> str:
+        if provider_id:
+            return f"provider:{provider_id}"
+        from urllib.parse import urlparse
+        clean = str(sample_path).replace("/vsicurl/", "").replace("/vsis3/", "s3://")
+        return urlparse(clean).netloc or "remote_default"
+
+    def _respect_server_cooldown(self, host_key: str, cooldown_sec: float, logger: logging.Logger) -> None:
+        last_ts = self._last_remote_io_ts.get(host_key)
+        if last_ts is not None and cooldown_sec > 0:
+            elapsed = time.monotonic() - last_ts
+            if elapsed < cooldown_sec:
+                wait_sec = cooldown_sec - elapsed
+                log_execution(logger, f"Server cooldown for '{host_key}': waiting {wait_sec:.1f}s...", logging.INFO)
+                time.sleep(wait_sec)
+
+    def _build_gdal_http_env(self, env_kwargs: Optional[Dict[str, str]] = None, num_threads: str = "1") -> Dict[str, str]:
+        """Coalesces HTTP range reads, stops sidecar 404 storms, and caches active blocks in RAM."""
+        base_env = {
+            "GDAL_NUM_THREADS": num_threads,
+            "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",       # Cuts ~75% of HTTP requests (no sidecar 404 probes)
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.vrt",
+            "VSI_CACHE": "TRUE",                               # Prevents re-fetching headers/blocks during warp
+            "VSI_CACHE_SIZE": "25000000",                      # 25 MB per handle
+            "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
+            "GDAL_HTTP_MULTIPLEX": "YES",                      # Reuse HTTP/2 connections cleanly
+            "CPL_VSIL_CURL_CHUNK_SIZE": "1048576",             # 1 MB range chunks instead of tiny fragments
+            "GTIFF_SRS_SOURCE": "EPSG",
+            "GDAL_HTTP_MAX_RETRY": "5",
+            "GDAL_HTTP_RETRY_DELAY": "3",
+            "GDAL_HTTP_TIMEOUT": "30",
+        }
+        if env_kwargs:
+            safe_env = {k: v for k, v in env_kwargs.items() if k not in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]}
+            base_env.update(safe_env)
+        return base_env
 
     def _parse_res_to_meters(self, res_str: str) -> float:
         """
@@ -296,21 +334,14 @@ class rasterCube(rasterEngine, dataCube, ABC):
         
         # 2. Extract Active Levels and Variables
         # Iterate through the defined structural levels (e.g., 'crop_types', 'forest_type')
+        self.level_variables: Dict[str, List[str]] = {}
         for level, settings in dataset_cfg.get('levels', {}).items():
-            
-            # Only process levels explicitly flagged for inclusion in the pipeline
             if settings.get('include', False):
                 self.levels.append(level)
-                
-                # Extract all target variables nested under this specific level.
-                # We filter the dictionary comprehension to keep only those marked as True.
-                active_vars = [
-                    var_name for var_name, is_active 
-                    in settings.get('variables', {}).items() 
-                    if is_active
-                ]
+                active_vars = [v for v, active in settings.get('variables', {}).items() if active]
+                self.level_variables[level] = active_vars
                 self.variables.extend(active_vars)
-                
+
         # 3. Deduplicate Variables
         # If different levels share variable abbreviations, or if the recipe is malformed,
         # converting to a set and back to a list ensures unique elements for the processing queue.
@@ -352,8 +383,12 @@ class rasterCube(rasterEngine, dataCube, ABC):
 
         manifest_chunks = []
 
-        # --- Process Level-by-Level ---
+       # --- Process Level-by-Level ---
         for level in levels:
+            level_vars = getattr(self, "level_variables", {}).get(level, variables)
+            if not level_vars:
+                continue
+
             # --- 2. Load ONLY the catalog file for the current level ---
             catalog_dict = getattr(self, "catalogs", {})
             unified_catalog = getattr(self, "catalog", "")
@@ -366,17 +401,32 @@ class rasterCube(rasterEngine, dataCube, ABC):
                 base_path = getattr(self, "catalog_path", unified_catalog)
                 level_catalog_path = f"{base_path}/{level}_catalog.parquet"
 
+            parquet_filters = [("level", "==", level), ("variable", "in", level_vars)]
+
             try:
-                level_gdf = gpd.read_parquet(level_catalog_path)
+                try:
+                    # Fast path: GeoParquet 1.1+ bbox row-group pruning + PyArrow predicate pushdown
+                    level_gdf = gpd.read_parquet(
+                        level_catalog_path, bbox=bbox, filters=parquet_filters
+                    )
+                except (ValueError, TypeError):
+                    # Fallback for GeoParquet 1.0 catalogs without covering bbox metadata
+                    level_gdf = gpd.read_parquet(
+                        level_catalog_path, filters=parquet_filters
+                    )
+
                 if logger:
                     log_execution(
                         logger,
-                        f"Loaded catalog for level '{level}' ({len(level_gdf)} rows) from {level_catalog_path}",
+                        f"Loaded filtered catalog for level '{level}' ({len(level_gdf)} rows) from {level_catalog_path}",
                         logging.INFO,
                     )
             except Exception as e:
                 if logger:
                     log_execution(logger, f"Failed to load catalog for level '{level}': {e}", logging.WARNING)
+                continue
+
+            if level_gdf.empty:
                 continue
 
             required_cols = ["geometry", "datetime", "level", "variable", "vsi_path"]
@@ -881,53 +931,45 @@ class rasterCube(rasterEngine, dataCube, ABC):
                     )
 
             # Check internal routing flag computed during plan generation
+            # Inside the `for (level, var_name), group_df in grouped_plan:` loop in process_cube (raster.py):
             is_tiled = (group_df['asset_type'] == 'tile').any()
+            host_key = self._get_host_key(target_paths[0], group_provider_id)
+            cooldown_sec = ctx.get("execution_config", {}).get("warp_cache_cleanup_delay_sec", 30)
+
+            self._respect_server_cooldown(host_key, cooldown_sec, logger)
+            gdal_net_env = self._build_gdal_http_env(env_kwargs)
 
             if is_tiled:
-                # Route tiled data (multiple spatial chunks per timestep) through VRT builder
                 log_execution(logger, "Processing data through tiled mosaic pipeline", logging.INFO)
                 output_path = self._process_tiled_mosaic(
-                    group_df=group_df,
-                    var_name=var_name,
-                    level=level,
-                    ctx=ctx,
-                    target_bounds=target_bounds,     
-                    target_grid_key=target_grid_key,
-                    target_crs=target_crs,            
-                    target_res=target_res,            
-                    max_workers=max_workers,          
-                    tracker=tracker,                  
-                    logger=logger,
-                    cloud_session=active_session,
-                    source_bbox=source_bbox,
-                    env_kwargs=env_kwargs  # Pass kwargs downstream
+                    group_df=group_df, var_name=var_name, level=level, ctx=ctx,
+                    target_bounds=target_bounds, target_grid_key=target_grid_key,
+                    target_crs=target_crs, target_res=target_res,
+                    max_workers=max_workers, tracker=tracker, logger=logger,
+                    cloud_session=active_session, source_bbox=source_bbox, env_kwargs=gdal_net_env
                 )
-                
-                if output_path:
-                    level_reprojected_paths[level][var_name] = output_path
-                    
             else:
-                # Route single global slices directly to chunked windowing
+                with tracker.track_strain(f"Network Fetch ({var_name})"):
+                    with rasterio.Env(session=active_session, **gdal_net_env) if active_session else rasterio.Env(**gdal_net_env):
+                        raw_fetched_data = parallel_fetch_rasters(
+                            paths=target_paths,
+                            geom=source_bbox,
+                            max_workers=dynamic_workers,
+                            cloud_session=active_session
+                        )
+
                 log_execution(logger, "Processing data through chunked timeseries pipeline", logging.INFO)
                 output_path = self._process_chunked_timeseries(
-                    group_df=group_df,
-                    var_name=var_name,
-                    level=level,
-                    ctx=ctx,
-                    target_bounds=target_bounds,
-                    target_grid_key=target_grid_key,
-                    target_crs=target_crs,
-                    target_res=target_res,
-                    raw_fetched_data=raw_fetched_data,
-                    max_workers=max_workers,
-                    tracker=tracker,
-                    logger=logger,
-                    cloud_session=active_session,
-                    env_kwargs=env_kwargs  # Pass kwargs downstream
+                    group_df=group_df, var_name=var_name, level=level, ctx=ctx,
+                    target_bounds=target_bounds, target_grid_key=target_grid_key,
+                    target_crs=target_crs, target_res=target_res,
+                    raw_fetched_data=raw_fetched_data, max_workers=max_workers,
+                    tracker=tracker, logger=logger, cloud_session=active_session, env_kwargs=gdal_net_env
                 )
-                if output_path:
-                    level_reprojected_paths[level][var_name] = output_path
+                del raw_fetched_data
+                gc.collect()
 
+            self._last_remote_io_ts[host_key] = time.monotonic()
             tracker.log_usage(f"END Processing {var_name}")
             
         # --- STAC Finalization ---
@@ -1446,7 +1488,6 @@ class rasterCube(rasterEngine, dataCube, ABC):
             target_bounds, target_crs, target_res, rule, target_classes if rule == "class_fraction" else None, 
             tracker, logger
         )
-
 
     def _assemble_and_export_cube(
         self, warped_paths: Union[List[str], Dict[int, List[str]]], var_name: str, level: str, 

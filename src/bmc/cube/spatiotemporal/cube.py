@@ -77,6 +77,7 @@ class dataCube():
         """
         logger = logging.getLogger(logger_name)
         logger.setLevel(level)
+        logger.propagate = False  # Prevents root logger from duplicating every console write
 
         # Prevent duplicate handlers if the logger already exists in memory
         if not logger.handlers:
@@ -162,7 +163,8 @@ class dataCube():
             "dataset_dir": dataset_dir,
             "log_dir": log_dir,
             "spatial_cfg": recipe.get('spatial', {}),
-            "export_format": recipe.get('export_as', {}).get('format', 'netcdf').lower()
+            "export_format": recipe.get('export_as', {}).get('format', 'netcdf').lower(),
+            "execution_config": dict(self.execution_config),  # <--- Expose config to raster.py
         }
 
         log_execution(logger, f"\n=== Initiating Data Cube Pipeline: '{cube_name}' | Dataset: '{dataset_name}' ===", logging.INFO)

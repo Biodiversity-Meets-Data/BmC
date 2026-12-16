@@ -83,6 +83,8 @@ class clmsCube(rasterCube):
         # CLMS pulls from both 'eodata' (CDSE) and private buckets, requiring dynamic per-request sessions
         self.cloud_session = None
 
+        self._session_cache: Dict[str, Tuple[Any, Dict[str, str]]] = {}
+
         # Anchor to the repo root using pathlib to ensure robust cross-platform path resolution
         repo_root = Path(bmc.__file__).parents[2]
         self.catalog_dir = os.path.join(repo_root, "meta", self.dataset_name)
@@ -109,6 +111,11 @@ class clmsCube(rasterCube):
             self.catalogs["clc"] = os.path.join(self.catalog_dir, "clc_catalog.parquet")
 
         self.temporally_static_levels = []
+
+        self.non_data_labels = {
+            "nodata", "no data", "outside area", "unclassified",
+            "65526", "65527", "65530", "65531", "65532", "65533", "65534"
+        }
 
         # Central registry mapping integer raster pixel values to their semantic classifications.
         # Required for CF-Compliant NetCDF export and the categorical fractional warping pipeline.
@@ -334,43 +341,41 @@ class clmsCube(rasterCube):
         import json
         import os
         
+        if provider_id in self._session_cache:
+            return self._session_cache[provider_id]
+
+        result = (None, {})
         if provider_id == "private" and self.private_credentials_path:
             expanded_path = os.path.expanduser(self.private_credentials_path)
             if os.path.exists(expanded_path):
                 with open(expanded_path) as f:
                     priv = json.load(f)
-                
-                # Native AWS Bucket: Omit endpoint_url, provide only standard region
                 session = AWSSession(
                     aws_access_key_id=priv.get("s3_access_key", priv.get("aws_access_key_id")),
                     aws_secret_access_key=priv.get("s3_secret_key", priv.get("aws_secret_access_key")),
                     region_name=priv.get("region_name", "eu-north-1")
                 )
-                return session, {}  # No explicit GDAL kwargs needed for native AWS infrastructure
-            
-        if provider_id == "cdse" and self.cdse_credentials_path:
+                result = (session, {})
+
+        elif provider_id == "cdse" and self.cdse_credentials_path:
             expanded_path = os.path.expanduser(self.cdse_credentials_path)
             if os.path.exists(expanded_path):
                 with open(expanded_path) as f:
                     cdse = json.load(f)
-                
-                # Custom Copernicus Bucket: Requires the endpoint protocol to be stripped 
-                # so it can be injected directly into GDAL's internal C++ S3 driver configuration.
                 raw_endpoint = cdse.get("s3_endpoint", "https://eodata.dataspace.copernicus.eu")
                 clean_endpoint = raw_endpoint.replace("https://", "").replace("http://", "").rstrip("/")
-                
                 session = AWSSession(
                     aws_access_key_id=cdse.get("s3_access_key", cdse.get("aws_access_key_id")),
                     aws_secret_access_key=cdse.get("s3_secret_key", cdse.get("aws_secret_access_key"))
                 )
-                env_kwargs = {
+                result = (session, {
                     "AWS_S3_ENDPOINT": clean_endpoint,
-                    "AWS_VIRTUAL_HOSTING": "FALSE",  # CDSE eodata uses path-style access, not virtual-hosted
+                    "AWS_VIRTUAL_HOSTING": "FALSE",
                     "AWS_HTTPS": "YES"
-                }
-                return session, env_kwargs
-            
-        return None, {}
+                })
+
+        self._session_cache[provider_id] = result
+        return result
 
     # =========================================================================
     # Abstract Method Implementations
@@ -410,8 +415,8 @@ class clmsCube(rasterCube):
         ValueError
             If the requested grid base/resolution combination does not exist in the registry.
         """
-        if variables is None:
-            variables = []
+        if not variables:
+            variables = getattr(self, "variables", [])
             
         if logger:
             logger.info("Resolving target grid base for CLMS data cube generation...")
@@ -455,13 +460,9 @@ class clmsCube(rasterCube):
         
         # 3. Determine the native resolution cap based on requested CLMS variables
         is_degree = (crs == "EPSG:4326")
-        
-        # Default CLMS High Resolution Layer base resolution cap is 10 meters
         base_limit = 0.00008333333333333333 if is_degree else 10.0
-        
-        # The 'clcplus' (LULUCF-INSTANCE) product has a natively coarser base resolution of 100m.
-        # If requested alongside HR layers, the entire output grid must be capped at 100m minimum.
-        if "LULUCF-INSTANCE" in variables:
+
+        if any(v in variables for v in ("LULUCF-INSTANCE", "landcover")):
             base_limit = 0.0008333333333333333 if is_degree else 100.0
             
         # 4. Enforce the cap: if requested grid cell size is physically smaller than the base_limit, downgrade it

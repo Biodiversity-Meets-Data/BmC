@@ -398,15 +398,22 @@ class vectorCube(vectorEngine, dataCube, ABC):
                     logger=logger
                 )
             elif topology == "point_cloud":
-                transformed_data = self.map_point_cloud_to_template(
+                pc_cfg = vector_cfg.get("topology_config", {}).get("point_cloud", {})
+                uncert_col = next((c for c in sanitized_gdf.columns if "uncertainty" in c.lower()), None)
+                stream_path = os.path.join(dataset_dir, f"{dataset_name}_pc_stream_tmp.parquet") if mapping_mode == "fractional" else None
+
+                transformed_data = self.map_point_cloud_streaming(
                     source_gdf=sanitized_gdf,
                     target_grid_name=target_grid_key,
-                    geom_column=topology,
+                    uncertainty_col=uncert_col,
+                    n_passes=pc_cfg.get("n_passes", 30),
+                    distribution=pc_cfg.get("distribution", "gaussian"),
+                    random_state=pc_cfg.get("random_state", None),
                     output_col="grid_idx",
                     mode=mapping_mode,
-                    classify_method=spatial_method,
                     target_bbox=target_bbox,
-                    logger=logger
+                    output_parquet_path=stream_path,
+                    logger=logger,
                 )
             elif topology == "polygon":
                 transformed_data = self.map_polygon_to_template(
@@ -502,12 +509,26 @@ class vectorCube(vectorEngine, dataCube, ABC):
 
         # Output the unaggregated mapping relationships
         if aggregate_cfg.get("export_unaggregated", False) or not aggregate_cfg:
-            log_execution(logger, f"Exporting unaggregated relational table to {unaggregated_path}...", logging.INFO)
-            unagg_export = self._apply_cf_temporal_standards(transformed_data, time_cols)
-            if "grid_idx" in unagg_export.columns:
-                unagg_export = unagg_export.dropna(subset=["grid_idx"]).reset_index(drop=True)
-            unagg_export.to_parquet(unaggregated_path)
-            final_unaggregated_path = unaggregated_path
+            if isinstance(transformed_data, str):
+                # Streamed fractional point cloud is already written to Parquet on disk
+                import shutil
+                shutil.copy2(transformed_data, unaggregated_path)
+                final_unaggregated_path = unaggregated_path
+            else:
+                log_execution(logger, f"Exporting unaggregated relational table to {unaggregated_path}...", logging.INFO)
+                unagg_export = self._apply_cf_temporal_standards(transformed_data, time_cols)
+                if "grid_idx" in unagg_export.columns:
+                    unagg_export = unagg_export.dropna(subset=["grid_idx"]).reset_index(drop=True)
+                if isinstance(unagg_export, gpd.GeoDataFrame):
+                    extra_geom_cols = [
+                        c for c in unagg_export.columns
+                        if c != unagg_export.geometry.name
+                        and (c == "point_cloud" or getattr(unagg_export[c], "dtype", None) == "geometry")
+                    ]
+                    if extra_geom_cols:
+                        unagg_export = unagg_export.drop(columns=extra_geom_cols)
+                unagg_export.to_parquet(unaggregated_path)
+                final_unaggregated_path = unaggregated_path
 
         # =====================================================================
         # 6. AGGREGATION & FINAL EXPORT (The Grouping/Weighting Math)
@@ -659,6 +680,72 @@ class vectorCube(vectorEngine, dataCube, ABC):
         log_execution(logger, f"Vector aggregation complete. Yielded {len(aggregated)} final cells.", logging.INFO)
         
         return aggregated.reset_index()
+
+    def aggregate_vector_cube_duckdb(
+        self,
+        mapping_parquet_path: str,
+        source_df: pd.DataFrame,
+        recipe: Dict[str, Any],
+        dataset_name: str,
+        logger: Optional[logging.Logger] = None,
+    ) -> pd.DataFrame:
+        dataset_cfg = recipe.get("sources", {}).get(dataset_name, {})
+        aggregate_cfg = dataset_cfg.get("aggregate", recipe.get("aggregate", {}))
+
+        recipe_groups = aggregate_cfg.get("group_by_columns", [])
+        metrics = aggregate_cfg.get("metrics", [])
+
+        # Pull ONLY columns needed for grouping/metrics (drops heavy columns like recordedby)
+        needed_src_cols = list({
+            c for c in (recipe_groups + [m.get("column") for m in metrics])
+            if c in source_df.columns
+        })
+        slim_source = source_df[needed_src_cols].copy()
+        slim_source["src_uid"] = source_df.index.values.astype(np.int64)
+
+        group_cols = ["m.grid_idx"] + [f"s.{c}" for c in recipe_groups if c in slim_source.columns]
+        select_exprs = list(group_cols)
+
+        sql_funcs = {
+            "sum": "SUM({expr})",
+            "mean": "AVG({expr})",
+            "min": "MIN({expr})",
+            "max": "MAX({expr})",
+            "count": "COUNT({expr})",
+            "nunique": "COUNT(DISTINCT {expr})",
+        }
+
+        for metric in metrics:
+            col = metric.get("column")
+            method = metric.get("method", "nunique").lower()
+            weighted = metric.get("weighted", False)
+            alias = metric.get("rename", f"{col}_{method}")
+
+            if col in ("fraction", "areal_fraction", "length_fraction"):
+                src_expr = f"m.{col}"
+            elif col in slim_source.columns:
+                if weighted and method in ("sum", "mean"):
+                    fallback = "1.0" if method == "sum" else "0.0"
+                    src_expr = f"(m.fraction * COALESCE(TRY_CAST(s.{col} AS DOUBLE), {fallback}))"
+                else:
+                    src_expr = f"s.{col}"
+            else:
+                continue
+
+            select_exprs.append(f"{sql_funcs[method].format(expr=src_expr)} AS {alias}")
+
+        con = duckdb.connect()
+        con.register("slim_source", slim_source)
+        query = f"""
+            SELECT {', '.join(select_exprs)}
+            FROM read_parquet('{mapping_parquet_path}') m
+            JOIN slim_source s ON m.src_uid = s.src_uid
+            WHERE m.grid_idx IS NOT NULL
+            GROUP BY {', '.join(group_cols)}
+        """
+        result = con.execute(query).df()
+        con.close()
+        return result
 
     def generate_vector_stac_item(
         self,
