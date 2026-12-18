@@ -20,3 +20,10 @@ package-dir = {"" = "src"}
 [tool.setuptools.packages.find]
 # This tells setuptools to only look for packages inside 'src'
 where = ["src"]
+
+[tool.setuptools.package-data]
+"bmc.meta" = [
+    "chelsa/chelsa_catalog.parquet",
+    "clms/*.parquet",
+    "clms/local/*.parquet",
+]
