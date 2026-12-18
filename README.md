@@ -1,6 +1,6 @@
 # Biodiversity meets Cubes: the BMD Cubing Engine
 
-A repository aimed at the development of the cubing engine that combines biodiversity data with abiotic data to produce data cubes ready for use within the VRE's of the [Biodiversity Meets Data (BMD)](https://bmd-project.eu/) project.
+A repository aimed at the development of the cubing engine that combines biodiversity data with abiotic data to produce data cubes ready for use within the VRE's of the [Biodiversity Meets Data (BMD)](https://bmd-project.eu/) project. 
 
 ## Repository Setup
 
@@ -30,3 +30,6 @@ conda activate BmC
 ```bash
 pip install -e .
 ```
+## Tutorials
+
+To familiarize yourself with the software package, we have provided several tutorials which can be found in the [tutorial section](https://github.com/Biodiversity-Meets-Data/BmC/tree/main/tutorials) of the repository
